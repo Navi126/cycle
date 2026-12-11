@@ -1,109 +1,163 @@
 pipeline {
     agent any
-    environment{
-        registry="357643164931.dkr.ecr.us-east-2.amazonaws.com/static-website-repo"
+    parameters {
+        string(name: 'ECR_REPO_NAME', defaultValue: 'cycle', description: 'Enter repository name')
+        string(name: 'AWS_ACCOUNT_ID', defaultValue: '590161299170', description: 'Enter aws account ID')
+        
+        }
+    environment {
+        SCANNER_HOME = tool 'mysonar'
     }
+    tools {
+        nodejs 'Node26'
+        jdk 'JDK21'
+    }
+    
+
     stages {
-        stage('Checkout') {
+        stage('Git') {
             steps {
-               checkout scmGit(branches: [[name: '*/master']], extensions: [], userRemoteConfigs: [[url: 'https://github.com/venkatreddybandi1999/static-website.git']])
+                git branch: 'master', url: 'https://github.com/Navi126/cycle-website.git'
             }
         }
         
-        // Building docker image
-        stage('Build docker image'){
-            steps{
-                sh "docker build -t $registry:${BUILD_NUMBER} ."
-            }
-            post {
-                success {
-                    echo "hello"
-                    // mail to: "venkatreddybandi1999@gmail.com"
-                    // subject: "status of image"
-                    // body: "Image successfully built"
+        stage ("Sonar-Qube") {
+            steps {
+                withSonarQubeEnv('sonar-scanner') {
+                    sh '$SCANNER_HOME/bin/sonar-scanner -Dsonar.projectKey="Cycle" -Dsonar.projectName="Cycle"'
                 }
             }
         }
+        stage ("Quality Gates") {
+            steps {
+                waitForQualityGate abortPipeline: false, credentialsId: 'Soanr-id'
+            }
+        }
+        stage ("Trivy Scan fs .") {
+            steps {
+                sh "trivy fs . --format table -o trivy_fs.html"
+            }
+        }
+        
+        stage ("Docker Build") {
+            steps {
+                sh"""
+                pwd
+                docker build -t ${params.ECR_REPO_NAME} .
+                """
+            }
+        }
+        
+        stage ("Creating ECR repo") {
+            steps {
+                withCredentials([string(credentialsId: 'AWS_ACCESS_KEY', variable: 'AWS_ACCESS_KEY'), string(credentialsId: 'AWS_SECRET_KEY', variable: 'AWS_SECRET_KEY')]) {
+                    sh """
+                    aws configure set aws_access_key_id $AWS_ACCESS_KEY
+                    aws configure set aws_secret_access_key $AWS_SECRET_KEY
+                    aws ecr describe-repositories --repository-names ${params.ECR_REPO_NAME} --region us-east-2 || \
+                    aws ecr create-repository --repository-name ${params.ECR_REPO_NAME} --region us-east-2
+                    
+                    """
+                }
+            }
+        }
+        stage ("Login to ECR ") {
+            steps {
+                withCredentials([string(credentialsId: 'AWS_ACCESS_KEY', variable: 'AWS_ACCESS_KEY'), string(credentialsId: 'AWS_SECRET_KEY', variable: 'AWS_SECRET_KEY')]) {
+                    sh """
+                    aws ecr get-login-password --region us-east-2 | docker login --username AWS --password-stdin ${params.AWS_ACCOUNT_ID}.dkr.ecr.us-east-2.amazonaws.com
+                    """
+                }
+            }
+        }
+        stage ("Tag Image") {
+            steps {
+                sh """
+                docker tag ${params.ECR_REPO_NAME}:latest ${params.AWS_ACCOUNT_ID}.dkr.ecr.us-east-2.amazonaws.com/${params.ECR_REPO_NAME}:${BUILD_NUMBER}
+                docker tag ${params.ECR_REPO_NAME}:latest ${params.AWS_ACCOUNT_ID}.dkr.ecr.us-east-2.amazonaws.com/${params.ECR_REPO_NAME}:latest
+                """
+            }
+        }
+        stage ("Trivy Image Scan") {
+            steps {
+                sh """
+                trivy image ${params.ECR_REPO_NAME}:latest
+                """
+            }
+        }
+        stage ("Image push to ECR") {
+            steps {
+                withCredentials([string(credentialsId: 'AWS_ACCESS_KEY', variable: 'AWS_ACCESS_KEY'), string(credentialsId: 'AWS_SECRET_KEY', variable: 'AWS_SECRET_KEY')]) {
+                sh """
+                docker push ${params.AWS_ACCOUNT_ID}.dkr.ecr.us-east-2.amazonaws.com/${params.ECR_REPO_NAME}:${BUILD_NUMBER}
+                docker push ${params.AWS_ACCOUNT_ID}.dkr.ecr.us-east-2.amazonaws.com/${params.ECR_REPO_NAME}:latest
+                """
+                }
+            }
+        }
+        
+        stage ("Docker images cleanup on Jenkins server") {
+            steps {
+                sh """
+                docker rmi ${params.AWS_ACCOUNT_ID}.dkr.ecr.us-east-2.amazonaws.com/${params.ECR_REPO_NAME}:${BUILD_NUMBER}
+                docker rmi ${params.AWS_ACCOUNT_ID}.dkr.ecr.us-east-2.amazonaws.com/${params.ECR_REPO_NAME}:latest
+                """
+            }
+        }
+        
+        stage ("Docker pull from ECR") {
+            steps {
+                sh """
+                docker pull ${params.AWS_ACCOUNT_ID}.dkr.ecr.us-east-2.amazonaws.com/${params.ECR_REPO_NAME}:latest
+                """
                 
-        // Uploading Docker image into ECR
-        stage("Uploading to ECR"){
-            steps{
-                sh "aws ecr get-login-password --region us-east-2 | docker login --username AWS --password-stdin $registry"
-                sh "docker push $registry:${BUILD_NUMBER}"
             }
         }
-        
-        // post {
-        //     success {
-        //         mail to: "venkatreddybandi1999@gmail.com"
-        //         subject: "status of image"
-        //         body: "Image successfully deployed to ECR"
-        //     }
-        // }
-        
-        // stopping previous container and removing
-        stage("Stopping previous container"){
-            steps{
-                sh "docker ps -f name=website-cont -q |xargs --no-run-if-empty docker container stop"
-                sh "docker rm website-cont"
-                // sh "docker ls -a -f name=website-cont -q | xargs -r docker container rm"
+        stage ("Clearing containers if already exists") {
+            steps {
+                sh """
+                docker ps -f name=${params.ECR_REPO_NAME}-container -q |xargs --no-run-if-empty docker container stop
+                docker rm ${params.ECR_REPO_NAME}-container
+                """
             }
         }
-        
-        // docker run
-        stage("Docker run"){
-            steps{
-                sh "docker run -itd --name website-cont -p 8081:80 $registry:${BUILD_NUMBER}"
+        stage ("Deploying this latest images") {
+            steps {
+                sh """
+                docker run -d --name ${params.ECR_REPO_NAME}-container -p 3001:80 ${params.AWS_ACCOUNT_ID}.dkr.ecr.us-east-2.amazonaws.com/${params.ECR_REPO_NAME}:latest
+                """
             }
         }
-        // post {
-        //     success {
-        //         mail to: "venkatreddybandi1999@gmail.com"
-        //         subject: "Status of Container"
-        //         body: "Image successfully built and container created , you can access with port 8081"
-        //     }
-        // }
+    }
+  post {
+        success {
+            mail(
+                to: 'naveenkandregula50@gmail.com',
+                subject: "SUCCESS: ${env.JOB_NAME} #${env.BUILD_NUMBER}",
+                mimeType: 'text/html',
+                body: """
+                    <h2>Application Deployed Successfully!</h2>
+                    <p>Project: ${env.JOB_NAME}</p>
+                    <p>Build Number: ${env.BUILD_NUMBER}</p>
+                    <p>Status: SUCCESS</p>
+                    <p>Build URL: <a href="${env.BUILD_URL}">View Build</a></p>
+                    <p>Application URL:
+                    <a href="http://${env.APP_IP}:3000">Open Application</a></p>
+                """
+            )
+        }
+
+        failure {
+            mail(
+                to: 'naveenkandregula50@gmail.com',
+                subject: "FAILED: ${env.JOB_NAME} #${env.BUILD_NUMBER}",
+                body: """
+                    Build Failed!
+                    Project: ${env.JOB_NAME}
+                    Build Number: ${env.BUILD_NUMBER}
+                    Build URL: ${env.BUILD_URL}
+                """
+            )
+        }
     }
 }
-// pipeline {
-//     agent any
-//     environment{
-//         registry="357643164931.dkr.ecr.us-east-2.amazonaws.com/static-website-repo"
-        
-//     }
-//     stages {
-//         stage('Hello') {
-//             steps {
-//                 git 'https://github.com/venkatreddybandi1999/static-website'
-//             }
-//         }
-//         stage ("Build Docker Image"){
-//             steps{
-//                 sh "docker build -t static-website-image:${BUILD_NUMBER} ."
-//             }
-//         }
-//         stage ("Docker run"){
-//             steps{
-//                 sh "docker run -itd --name static-website-cont -p 8081:80 static-website-image:${BUILD_NUMBER}"
-//             }
-//         }
-//         stage("AWS Configure"){
-//             steps{
-//                 withCredentials([[
-//                     $class:'AmazonWebServicesCredentialsBinding',
-//                     credentialsId: 'aws-jenkins',
-//                     accessKeyVariable: 'AWS_ACCESS_KEY_ID',
-//                     secretKeyVariable: 'AWS_SECRET_ACCESS_KEY']]){
-//                         sh "aws s3 ls"
-//                     }
-//             }
-//         }
-//         stage("Docker login"){
-//             steps{
-//               sh "aws ecr get-login-password --region us-east-2 | docker login --username AWS --password-stdin 357643164931.dkr.ecr.us-east-2.amazonaws.com"
-//               sh "docker push static-website-image:${BUILD_NUMBER}"
-//             }
-//         }
-//     }
-// }
-
